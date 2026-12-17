@@ -316,6 +316,10 @@ fun StreamsScreen(
         }
     }
 
+    val seasonRequest = if (isDesktop && seasonNumber != null && episodeNumber != null)
+        SeasonRequest(type, parentMetaId, parentMetaType, title, logo, poster, background,
+            seasonNumber, videoId, episodeNumber) else null
+    androidx.compose.runtime.CompositionLocalProvider(LocalSeasonRequest provides seasonRequest) {
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -462,6 +466,7 @@ fun StreamsScreen(
                 )
             },
         )
+    }
     }
 }
 
@@ -1041,6 +1046,7 @@ private fun LazyListScope.streamSection(
                         stream.needsServerPreparation ||
                         DirectDebridPlaybackResolver.shouldResolveToPlayableStream(stream))
                 ) {
+                    SeasonButton(stream)
                     androidx.compose.material3.IconButton(onClick = { onStreamDownload(stream) }) {
                         Icon(Icons.Rounded.Download, stringResource(Res.string.streams_download_file))
                     }
