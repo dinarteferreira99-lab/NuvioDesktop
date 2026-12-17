@@ -608,7 +608,7 @@ private fun String.fileExtensionFromUrl(): String? {
     return suffix.takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
 }
 
-private fun String.isSupportedDownloadUrl(): Boolean {
+internal fun String.isSupportedDownloadUrl(): Boolean {
     val normalized = trim().lowercase()
     if (normalized.startsWith("magnet:")) return false
     if (normalized.endsWith(".m3u8") || normalized.contains(".m3u8?")) return false

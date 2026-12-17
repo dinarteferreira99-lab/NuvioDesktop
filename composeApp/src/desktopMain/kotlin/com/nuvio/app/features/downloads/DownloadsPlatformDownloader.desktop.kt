@@ -178,6 +178,16 @@ internal actual object DownloadsPlatformDownloader {
             error("Download failed with HTTP $statusCode")
         }
 
+        // Addon redirects can end at a login page or a JSON error with HTTP 200.
+        val mime = response.headers().firstValue("Content-Type").orElse("")
+            .substringBefore(';').trim().lowercase()
+        if (mime == "text/html" || mime == "application/json" || mime.endsWith("+json") ||
+            mime.contains("mpegurl") || mime == "application/dash+xml"
+        ) {
+            response.body().close()
+            error("Provider returned a page, error or playlist. Refresh streams and choose a direct video file.")
+        }
+
         val isPartialResume = statusCode == 206 && resumeFromBytes > 0L
         val appendToTemp = isPartialResume
         val startingBytes = if (appendToTemp) resumeFromBytes else 0L
