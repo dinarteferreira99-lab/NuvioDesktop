@@ -2,6 +2,11 @@ package com.nuvio.app.features.downloads
 
 import com.nuvio.app.core.storage.DesktopStorage
 import com.sun.net.httpserver.HttpServer
+import com.nuvio.app.features.details.MetaVideo
+import com.nuvio.app.features.streams.StreamItem
+import com.nuvio.app.features.streams.StreamBehaviorHints
+import com.nuvio.app.features.streams.seasonEpisodes
+import com.nuvio.app.features.streams.seasonMatch
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.URI
@@ -268,6 +273,82 @@ class DesktopDownloadResumeTest {
             server.stop(0)
             destination.delete()
             File(downloadsDir, "$fileName.part").delete()
+        }
+    }
+
+    @Test
+    fun seasonSelectionUsesMatchingAddonAndQuality() {
+        val first = MetaVideo("one", "First", season = 2, episode = 1)
+        val second = first.copy(id = "two", episode = 2)
+        val videos = listOf(second, first.copy(season = 1), first, second, first.copy(episode = 3, available = false))
+        assertEquals(listOf(first, second), seasonEpisodes(videos, 2))
+        val seed = StreamItem(name = "1080p", addonName = "Example", addonId = "addon:test",
+            url = "https://example.org/a.mp4", behaviorHints = StreamBehaviorHints(bingeGroup = "series"))
+        val match = seed.copy(url = "https://example.org/b.mp4")
+        val wrong = listOf(match.copy(name = "720p"), match.copy(addonId = "other"))
+        assertNull(seasonMatch(seed, wrong))
+        assertEquals(match, seasonMatch(seed, wrong + match.copy(behaviorHints = StreamBehaviorHints()) + match))
+    }
+
+    @Test
+    fun parallelRangesKeepExactBytes() = checkRanges(false)
+
+    @Test
+    fun ignoredRangesFallBackToFullTransfer() = checkRanges(true)
+
+    private fun checkRanges(ignoreRanges: Boolean) {
+        val bytes = Random(17).nextBytes(17 * 1024 * 1024 + 73)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+        server.executor = pool
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val ranges = AtomicInteger()
+        server.createContext("/file") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range")
+            exchange.responseHeaders.add("Accept-Ranges", "bytes")
+            exchange.responseHeaders.add("ETag", "\"test\"")
+            if (range != null) ranges.incrementAndGet()
+            try {
+                if (range == null || ignoreRanges) {
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                } else {
+                    val (from, to) = range.removePrefix("bytes=").split("-").map { it.toInt() }
+                    val current = active.incrementAndGet()
+                    peak.updateAndGet { maxOf(it, current) }
+                    try {
+                        Thread.sleep(if (from == 0) 100L else 30L)
+                        exchange.responseHeaders.add("Content-Range", "bytes $from-$to/${bytes.size}")
+                        exchange.sendResponseHeaders(206, (to - from + 1).toLong())
+                        exchange.responseBody.use { it.write(bytes, from, to - from + 1) }
+                    } finally { active.decrementAndGet() }
+                }
+            } finally { exchange.close() }
+        }
+        server.start()
+        val name = "range-test-${System.nanoTime()}.mp4"
+        val file = DesktopStorage.rootDir.resolve("downloads").resolve(name).toFile()
+        val done = CountDownLatch(1)
+        var failure: String? = null
+        try {
+            DownloadsPlatformDownloader.start(
+                request = DownloadPlatformRequest(testItem("http://127.0.0.1:${server.address.port}/file", name)),
+                onProgress = { _, _ -> },
+                onSuccess = { _, _ -> done.countDown() },
+                onFailure = { failure = it; done.countDown() },
+                onPaused = { done.countDown() },
+            )
+            assertTrue(done.await(30, TimeUnit.SECONDS))
+            assertNull(failure)
+            assertTrue(ranges.get() > 0)
+            if (!ignoreRanges) assertTrue(peak.get() in 2..4)
+            assertContentEquals(bytes, file.readBytes())
+        } finally {
+            server.stop(0)
+            pool.shutdownNow()
+            file.delete()
+            File(file.parentFile, "$name.part").delete()
         }
     }
 

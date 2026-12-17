@@ -5,6 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -147,6 +149,7 @@ internal actual object DownloadsPlatformDownloader {
         request: DownloadPlatformRequest,
         tempFile: File,
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+        allowParallel: Boolean = true,
     ): Long? {
         var resumeFromBytes = tempFile.partialLength()
         var response = sendDownloadRequest(request, resumeFromBytes.takeIf { it > 0L })
@@ -201,13 +204,31 @@ internal actual object DownloadsPlatformDownloader {
             contentRangeHeader = response.headers().firstValue("Content-Range").orElse(null),
             contentLength = response.headers().firstValue("Content-Length").orElse(null)?.toLongOrNull(),
         )
+        // Only split plain, seekable files. Keep the normal path for torrents and streaming servers.
+        if (allowParallel && request.item.torrentSource == null && totalBytes != null &&
+            totalBytes - startingBytes >= 16L * 1024 * 1024 &&
+            (isPartialResume || response.headers().firstValue("Accept-Ranges").orElse("").equals("bytes", true)) &&
+            response.headers().firstValue("Content-Encoding").orElse("identity").equals("identity", true) &&
+            request.sourceHeaders.keys.none { it.equals("Range", true) || it.equals("If-Range", true) } &&
+            (response.uri() == URI(request.sourceUrl) || request.sourceHeaders.isEmpty())
+        ) {
+            response.body().close()
+            try {
+                transferRanges(response, request, tempFile, startingBytes, totalBytes, onProgress)
+                return totalBytes
+            } catch (_: IOException) {
+                currentCoroutineContext().ensureActive()
+                // Only contiguous bytes have reached disk. Resume normally if the CDN ignores a range.
+                return transferToTempFile(request, tempFile, onProgress, allowParallel = false)
+            }
+        }
         var downloadedBytes = startingBytes
         onProgress(downloadedBytes, totalBytes)
         var lastProgressAtNanos = System.nanoTime()
 
         response.body().use { input ->
             FileOutputStream(tempFile, appendToTemp).use { output ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                val buffer = ByteArray(256 * 1024)
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val read = runInterruptible { input.read(buffer) }
@@ -233,6 +254,70 @@ internal actual object DownloadsPlatformDownloader {
             throw IOException("Connection closed after $downloadedBytes of $totalBytes bytes")
         }
         return totalBytes
+    }
+
+    // A bounded sliding window limits memory to four chunks and preserves .part resume semantics.
+    private suspend fun transferRanges(
+        original: HttpResponse<java.io.InputStream>,
+        request: DownloadPlatformRequest,
+        file: File,
+        start: Long,
+        total: Long,
+        progress: (Long, Long?) -> Unit,
+    ) = coroutineScope {
+        val validator = original.headers().firstValue("ETag").orElse(null)?.takeIf { it.startsWith("\"") }
+            ?: original.headers().firstValue("Last-Modified").orElse(null)
+        val chunkSize = 2 * 1024 * 1024
+        val pending = ArrayDeque<kotlinx.coroutines.Deferred<ByteArray>>()
+        var next = start
+        fun schedule() {
+            if (next >= total) return
+            val from = next
+            val size = minOf(total - from, chunkSize.toLong()).toInt()
+            next += size
+            pending.addLast(async(Dispatchers.IO) {
+                val end = from + size - 1
+                val builder = HttpRequest.newBuilder(original.uri()).timeout(Duration.ofSeconds(60))
+                request.sourceHeaders.forEach { (key, value) ->
+                    if (key.isNotBlank() && value.isNotBlank()) builder.header(key, value)
+                }
+                builder.header("Range", "bytes=$from-$end")
+                if (validator != null) builder.header("If-Range", validator)
+                runInterruptible {
+                    val part = desktopDownloadHttpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
+                    part.body().use { input ->
+                        if (part.statusCode() != 206 || part.uri() != original.uri() ||
+                            part.contentRange() != ContentRange(from, end, total) ||
+                            !part.headers().firstValue("Content-Encoding").orElse("identity").equals("identity", true) ||
+                            part.headers().firstValue("ETag").orElse("") != original.headers().firstValue("ETag").orElse("") ||
+                            part.headers().firstValue("Last-Modified").orElse("") != original.headers().firstValue("Last-Modified").orElse("")
+                        ) throw IOException("Inconsistent download range")
+                        val bytes = ByteArray(size)
+                        if (input.readNBytes(bytes, 0, size) != size || input.read() != -1)
+                            throw IOException("Unexpected download range length")
+                        bytes
+                    }
+                }
+            })
+        }
+        var written = start
+        var lastUpdate = System.nanoTime()
+        progress(written, total)
+        FileOutputStream(file, start > 0).use { output ->
+            repeat(4) { schedule() }
+            while (pending.isNotEmpty()) {
+                val bytes = pending.removeFirst().await()
+                currentCoroutineContext().ensureActive()
+                output.write(bytes)
+                written += bytes.size
+                schedule()
+                val now = System.nanoTime()
+                if (now - lastUpdate >= ProgressIntervalNanos || written == total) {
+                    progress(written, total)
+                    lastUpdate = now
+                }
+            }
+        }
     }
 
     private suspend fun sendDownloadRequest(
