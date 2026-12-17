@@ -115,6 +115,7 @@ import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.features.watchprogress.WatchProgressEntry
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watched.watchedItemKeys
+import com.nuvio.app.features.downloads.isSupportedDownloadUrl
 import com.nuvio.app.isDesktop
 import com.nuvio.app.navigation.LocalUseNativeNavigation
 import kotlinx.coroutines.CancellationException
@@ -262,6 +263,59 @@ fun StreamsScreen(
 
     if (showLoadingScreen) return
 
+    val downloadStreamAction: (StreamItem) -> Unit = { stream ->
+        fun enqueueDownload(downloadStream: StreamItem) {
+            val result = DownloadsRepository.enqueueFromStream(
+                contentType = type,
+                videoId = videoId,
+                parentMetaId = parentMetaId,
+                parentMetaType = parentMetaType,
+                title = title,
+                logo = logo,
+                poster = poster,
+                background = background,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                episodeTitle = episodeTitle,
+                episodeThumbnail = episodeThumbnail,
+                stream = downloadStream,
+            )
+            NuvioToastController.show(result.toastMessage())
+        }
+        if (stream.needsServerPreparation) {
+            downloadScope.launch {
+                val prepared = try {
+                    ServerStreams.prepareDownload(stream)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    NuvioToastController.show(error.serverDownloadMessage())
+                    return@launch
+                }
+                enqueueDownload(prepared)
+            }
+        } else if (DirectDebridPlaybackResolver.shouldResolveToPlayableStream(stream)) {
+            downloadScope.launch {
+                val resolved = DirectDebridPlaybackResolver.resolveToPlayableStream(
+                    stream = stream,
+                    season = seasonNumber,
+                    episode = episodeNumber,
+                )
+                when (resolved) {
+                    is DirectDebridPlayableResult.Success -> enqueueDownload(resolved.stream)
+                    else -> {
+                        val message = resolved.toastMessage()
+                        if (message != null) {
+                            NuvioToastController.show(message)
+                        }
+                    }
+                }
+            }
+        } else {
+            enqueueDownload(stream)
+        }
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -289,6 +343,7 @@ fun StreamsScreen(
                 onStreamSelected = { stream, positionMs, progressFraction ->
                     onStreamSelected(stream, positionMs, progressFraction)
                 },
+                onStreamDownload = downloadStreamAction,
                 onStreamLongPress = { stream ->
                     streamActionsTarget = StreamActionsTarget(stream = stream)
                 },
@@ -316,6 +371,7 @@ fun StreamsScreen(
                 onStreamSelected = { stream, positionMs, progressFraction ->
                     onStreamSelected(stream, positionMs, progressFraction)
                 },
+                onStreamDownload = downloadStreamAction,
                 onStreamLongPress = { stream ->
                     streamActionsTarget = StreamActionsTarget(stream = stream)
                 },
@@ -396,58 +452,7 @@ fun StreamsScreen(
                     NuvioToastController.show(noDirectStreamLinkText)
                 }
             },
-            onDownload = { stream ->
-                fun enqueueDownload(downloadStream: StreamItem) {
-                    val result = DownloadsRepository.enqueueFromStream(
-                        contentType = type,
-                        videoId = videoId,
-                        parentMetaId = parentMetaId,
-                        parentMetaType = parentMetaType,
-                        title = title,
-                        logo = logo,
-                        poster = poster,
-                        background = background,
-                        seasonNumber = seasonNumber,
-                        episodeNumber = episodeNumber,
-                        episodeTitle = episodeTitle,
-                        episodeThumbnail = episodeThumbnail,
-                        stream = downloadStream,
-                    )
-                    NuvioToastController.show(result.toastMessage())
-                }
-                if (stream.needsServerPreparation) {
-                    downloadScope.launch {
-                        val prepared = try {
-                            ServerStreams.prepareDownload(stream)
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Throwable) {
-                            NuvioToastController.show(error.serverDownloadMessage())
-                            return@launch
-                        }
-                        enqueueDownload(prepared)
-                    }
-                } else if (DirectDebridPlaybackResolver.shouldResolveToPlayableStream(stream)) {
-                    downloadScope.launch {
-                        val resolved = DirectDebridPlaybackResolver.resolveToPlayableStream(
-                            stream = stream,
-                            season = seasonNumber,
-                            episode = episodeNumber,
-                        )
-                        when (resolved) {
-                            is DirectDebridPlayableResult.Success -> enqueueDownload(resolved.stream)
-                            else -> {
-                                val message = resolved.toastMessage()
-                                if (message != null) {
-                                    NuvioToastController.show(message)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    enqueueDownload(stream)
-                }
-            },
+            onDownload = downloadStreamAction,
             onOpen = { stream, openExternally ->
                 onStreamActionOpen(
                     stream,
@@ -477,6 +482,7 @@ private fun MobileStreamsLayout(
     resumePositionMs: Long?,
     resumeProgressFraction: Float?,
     onStreamSelected: (stream: StreamItem, resumePositionMs: Long?, resumeProgressFraction: Float?) -> Unit,
+    onStreamDownload: (StreamItem) -> Unit,
     onStreamLongPress: (StreamItem) -> Unit,
     onStreamSecondaryClick: (StreamItem, Offset) -> Unit,
     onRefresh: () -> Unit,
@@ -529,6 +535,7 @@ private fun MobileStreamsLayout(
                     debridEnabled = debridEnabled,
                     appendInstantServiceToDefaultName = appendInstantServiceToDefaultName,
                     onStreamSelected = onStreamSelected,
+                    onStreamDownload = onStreamDownload,
                     onStreamLongPress = onStreamLongPress,
                     onStreamSecondaryClick = onStreamSecondaryClick,
                     resumePositionMs = resumePositionMs,
@@ -773,6 +780,7 @@ internal fun StreamList(
     debridEnabled: Boolean,
     appendInstantServiceToDefaultName: Boolean,
     onStreamSelected: (stream: StreamItem, resumePositionMs: Long?, resumeProgressFraction: Float?) -> Unit,
+    onStreamDownload: (StreamItem) -> Unit,
     onStreamLongPress: (StreamItem) -> Unit,
     onStreamSecondaryClick: (StreamItem, Offset) -> Unit,
     resumePositionMs: Long?,
@@ -874,6 +882,7 @@ internal fun StreamList(
                             torrentNotSupportedText = torrentNotSupportedText,
                             fetchingText = fetchingText,
                             onStreamSelected = onStreamSelected,
+                            onStreamDownload = onStreamDownload,
                             onStreamLongPress = onStreamLongPress,
                             onStreamSecondaryClick = onStreamSecondaryClick,
                             resumePositionMs = resumePositionMs,
@@ -956,6 +965,7 @@ private fun LazyListScope.streamSection(
     torrentNotSupportedText: String,
     fetchingText: String,
     onStreamSelected: (stream: StreamItem, resumePositionMs: Long?, resumeProgressFraction: Float?) -> Unit,
+    onStreamDownload: (StreamItem) -> Unit,
     onStreamLongPress: (StreamItem) -> Unit,
     onStreamSecondaryClick: (StreamItem, Offset) -> Unit,
     resumePositionMs: Long?,
@@ -998,31 +1008,44 @@ private fun LazyListScope.streamSection(
                 stream.needsLocalDebridResolve &&
                     !AppFeaturePolicy.p2pEnabled &&
                     !(debridEnabled && stream.isAddonDebridCandidate)
-            StreamCard(
-                stream = stream,
-                enabled = isSelectable || isUnsupportedTorrentStream,
-                appendInstantServiceToDefaultName = appendInstantServiceToDefaultName,
-                showFileSizeBadges = showFileSizeBadges,
-                showAddonLogo = showAddonLogo,
-                badgePlacement = badgePlacement,
-                onClick = {
-                    if (isSelectable) {
-                        onStreamSelected(stream, resumePositionMs, resumeProgressFraction)
-                    } else if (isUnsupportedTorrentStream) {
-                        NuvioToastController.show(torrentNotSupportedText)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StreamCard(
+                    modifier = Modifier.weight(1f),
+                    stream = stream,
+                    enabled = isSelectable || isUnsupportedTorrentStream,
+                    appendInstantServiceToDefaultName = appendInstantServiceToDefaultName,
+                    showFileSizeBadges = showFileSizeBadges,
+                    showAddonLogo = showAddonLogo,
+                    badgePlacement = badgePlacement,
+                    onClick = {
+                        if (isSelectable) {
+                            onStreamSelected(stream, resumePositionMs, resumeProgressFraction)
+                        } else if (isUnsupportedTorrentStream) {
+                            NuvioToastController.show(torrentNotSupportedText)
+                        }
+                    },
+                    onLongClick = {
+                        if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
+                            onStreamLongPress(stream)
+                        }
+                    },
+                    onSecondaryClick = { position ->
+                        if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
+                            onStreamSecondaryClick(stream, position)
+                        }
+                    },
+                )
+                if (isDesktop && AppFeaturePolicy.downloadsEnabled &&
+                    stream.behaviorHints.clearKeys == null &&
+                    (stream.playableDirectUrl?.isSupportedDownloadUrl() == true ||
+                        stream.needsServerPreparation ||
+                        DirectDebridPlaybackResolver.shouldResolveToPlayableStream(stream))
+                ) {
+                    androidx.compose.material3.IconButton(onClick = { onStreamDownload(stream) }) {
+                        Icon(Icons.Rounded.Download, stringResource(Res.string.streams_download_file))
                     }
-                },
-                onLongClick = {
-                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
-                        onStreamLongPress(stream)
-                    }
-                },
-                onSecondaryClick = { position ->
-                    if (stream.playableDirectUrl != null || stream.shouldOpenExternally || stream.isAddonDebridCandidate) {
-                        onStreamSecondaryClick(stream, position)
-                    }
-                },
-            )
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
         }
     }

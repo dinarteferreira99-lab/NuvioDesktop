@@ -17,6 +17,42 @@ import kotlin.test.assertTrue
 
 class DesktopDownloadResumeTest {
     @Test
+    fun addonRedirectToLoginPageDoesNotCreateVideo() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/addon") { exchange ->
+            exchange.responseHeaders.add("Location", "/login")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.createContext("/login") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            exchange.sendResponseHeaders(200, 5)
+            exchange.responseBody.use { it.write("login".encodeToByteArray()) }
+        }
+        server.start()
+        val fileName = "nuvio-addon-test-${System.nanoTime()}.mkv"
+        val file = DesktopStorage.rootDir.resolve("downloads").resolve(fileName).toFile()
+        val done = CountDownLatch(1)
+        var failure: String? = null
+        try {
+            DownloadsPlatformDownloader.start(
+                request = DownloadPlatformRequest(testItem("http://127.0.0.1:${server.address.port}/addon", fileName)),
+                onProgress = { _, _ -> },
+                onSuccess = { _, _ -> done.countDown() },
+                onFailure = { failure = it; done.countDown() },
+                onPaused = { done.countDown() },
+            )
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            assertTrue(failure.orEmpty().contains("Provider returned"))
+            assertTrue(!file.exists())
+        } finally {
+            server.stop(0)
+            file.delete()
+            File(file.parentFile, "$fileName.part").delete()
+        }
+    }
+
+    @Test
     fun dropped_connections_resume_from_the_partial_file_instead_of_failing() {
         val payload = Random(42).nextBytes(3 * 1024 * 1024)
         val dropAfterBytes = 512 * 1024
